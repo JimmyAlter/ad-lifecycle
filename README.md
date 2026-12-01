@@ -76,12 +76,15 @@ Every command has comment-based help with examples: `Get-Help New-AdLifecycleUse
 - **Record before destroy.** The leaver captures all group memberships in its output, and
   optionally in a CSV, before removing anything. If the CSV cannot be written, the account is
   not touched. If disabling fails, nothing else is changed.
-- **Refuse the dangerous targets.** The leaver never offboards the built-in Administrator,
-  krbtgt or the account running it, and needs `-Force` for protected accounts (`adminCount = 1`
-  or members of Domain, Schema or Enterprise Admins or `BUILTIN\Administrators`, also nested).
-  Re-running it on an account that is already offboarded changes nothing.
-- **Audit trail.** With `-LogPath`, every change is appended as one JSON line (who, when, which
-  DC, ticket, what was planned, what failed), without passwords.
+- **Refuse the dangerous targets.** The leaver and the mover never change the built-in
+  Administrator, krbtgt or the account running them, and need `-Force` for protected accounts
+  (`adminCount = 1`, or members, also nested, of a privileged group such as Domain Admins or
+  Backup Operators; full list in [docs/leaver.md](docs/leaver.md#safety-guard)).
+  Re-running the leaver on an account that is already offboarded changes nothing; if a group
+  removal failed last time, only that group is removed.
+- **Audit trail.** With `-LogPath`, every change and every refusal is appended as one JSON line
+  (who, when, which DC, ticket, what was planned, what failed or why it was refused), without
+  passwords.
 - **Passwords only as SecureString.** Initial passwords come from
   `System.Security.Cryptography.RandomNumberGenerator` (unbiased, with guaranteed upper/lower/
   digit/symbol), never exist as a `System.String`, and are never printed or logged. The result
@@ -214,8 +217,9 @@ What if: Performing the operation "Change department 'Finance' -> 'Sales'; add t
 ```
 
 `-Department`, `-Site`, `-Title` and `-Manager` are each optional, but at least one is required.
-The mover uses the leaver's guard: it refuses the built-in Administrator and krbtgt, and
-protected accounts (`adminCount = 1`, privileged group members) unless `-Force` is given.
+The mover uses the leaver's guard: it refuses the built-in Administrator, krbtgt and the account
+running it (also the `-Credential` account), and protected accounts (`adminCount = 1`,
+privileged group members) unless `-Force` is given.
 `Set-AdLifecycleDepartment`, the 0.1.0 name of this command, still works as an alias.
 
 ### Leaver
@@ -232,13 +236,11 @@ Applied       : False
 ```
 
 `-Ticket` is mandatory. The leaver refuses, without changing anything, the built-in
-Administrator (RID 500), krbtgt (RID 502) and the account running it: the current Windows user
-and the `-Credential` account, which is looked up in AD once (by UPN, or by `sAMAccountName`
-for `DOMAIN\name`) and compared by SID. Protected accounts need `-Force`: `adminCount = 1`, or
-membership, also nested (`tokenGroups`), of Domain Admins, Schema Admins, Enterprise Admins or
-BUILTIN\Administrators. An account that is already disabled and already in
-`DisabledOU` is skipped with a warning (`Skipped = True`), so re-running a bulk CSV does not
-overwrite the original description and ticket. The primary group and Domain Users are kept, matched by RID (the
+Administrator, krbtgt and the account running it (also the `-Credential` account), and needs
+`-Force` for protected accounts. A re-run skips an account that is already offboarded, and only
+removes the groups left over when a previous removal failed. The steps, the list of protected
+groups and the re-run rules are in [docs/leaver.md](docs/leaver.md). The primary group and
+Domain Users are kept, matched by RID (the
 `primaryGroupID` and 513) rather than by name, so it also works on localized domains
 ("Usuarios del dominio"). Memberships come from the user's `memberOf` and `primaryGroupID`
 rather than `Get-ADPrincipalGroupMembership`, which fails outright for users in groups that
@@ -277,7 +279,8 @@ only reports; what to do with the list is up to you.
 
 With `-LogPath` (or `LogPath` in the configuration), the joiner, mover and leaver append one JSON
 line per user they change (JSON Lines, UTF-8 without BOM), after the change, including partial
-failures and a failed create or disable. Nothing is logged under `-WhatIf`, and initial
+failures and a failed create or disable. A user refused by the safety guard also gets a line,
+with `Applied = false` and the reason in `Refused`. Nothing is logged under `-WhatIf`, and initial
 passwords are never logged. `-Ticket` is mandatory for the leaver and optional for the joiner
 (also from a `Ticket` CSV column) and the mover.
 

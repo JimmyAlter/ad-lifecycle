@@ -165,6 +165,24 @@ Describe 'Audit log' {
             $entry.Changes.MoveTo | Should -Be 'OU=Users,OU=Cordoba,OU=Sites,OU=Corp,DC=corp,DC=example'
         }
 
+        It 'logs a refusal of the safety guard, with Applied = false' {
+            $log = Join-Path $TestDrive 'mover-refused.jsonl'
+            Mock Get-ADUser -ModuleName AdLifecycle -ParameterFilter { $Identity -eq 'bkp1' } -MockWith {
+                New-TestAdUser -SamAccountName 'bkp1' -DistinguishedName "CN=Backup One,$madridOu" -Rid 1710 -Property @{ tokenGroups = @('S-1-5-32-551') }
+            }
+
+            $null = Invoke-Captured { Set-AdLifecycleUser -Identity bkp1 -Title 'Lead' -Ticket 'CHG-78' -ConfigPath $ExampleConfigPath -LogPath $log -Confirm:$false -ErrorAction Continue }
+
+            $entry = (Read-AuditLog $log)[0]
+            $entry.Command | Should -Be 'Set-AdLifecycleUser'
+            $entry.Target | Should -Be 'bkp1'
+            $entry.Ticket | Should -Be 'CHG-78'
+            $entry.Applied | Should -BeFalse
+            $entry.Refused | Should -BeLike '*member of Backup Operators*'
+            $entry.Errors[0] | Should -BeLike "Refusing to change 'bkp1'*"
+            Should -Invoke Set-ADUser -ModuleName AdLifecycle -Times 0 -Exactly
+        }
+
         It 'writes nothing when there is nothing to change' {
             $log = Join-Path $TestDrive 'mover-noop.jsonl'
             Set-AdLifecycleUser -Identity lmunoz -Title Accountant -ConfigPath $ExampleConfigPath -LogPath $log -Confirm:$false | Out-Null
@@ -189,6 +207,35 @@ Describe 'Audit log' {
             $entry.Changes.RemoveGroups | Should -Be @('GG-Finance')
             $entry.Changes.KeptGroups | Should -Be @('Domain Users')
             $entry.Changes.MoveTo | Should -Be $disabledOu
+        }
+
+        It 'logs a refusal of the safety guard, with Applied = false, but not under -WhatIf' {
+            $log = Join-Path $TestDrive 'leaver-refused.jsonl'
+            Mock Get-ADUser -ModuleName AdLifecycle -ParameterFilter { $Identity -eq 'krbtgt' } -MockWith {
+                New-TestAdUser -SamAccountName 'krbtgt' -DistinguishedName 'CN=krbtgt,CN=Users,DC=corp,DC=example' -Rid 502
+            }
+
+            $null = Invoke-Captured { Disable-AdLifecycleUser -Identity krbtgt -Ticket 'INC-5' -ConfigPath $ExampleConfigPath -LogPath $log -WhatIf -ErrorAction Continue }
+            $log | Should -Not -Exist
+
+            $null = Invoke-Captured { Disable-AdLifecycleUser -Identity krbtgt -Ticket 'INC-5' -ConfigPath $ExampleConfigPath -LogPath $log -Force -Confirm:$false -ErrorAction Continue }
+
+            $entries = @(Read-AuditLog $log)
+            $entries.Count | Should -Be 1
+            $entries[0].Command | Should -Be 'Disable-AdLifecycleUser'
+            $entries[0].Target | Should -Be 'krbtgt'
+            $entries[0].Ticket | Should -Be 'INC-5'
+            $entries[0].Applied | Should -BeFalse
+            $entries[0].Refused | Should -BeLike '*krbtgt account (RID 502)*'
+            $entries[0].Errors[0] | Should -BeLike "Refusing to offboard 'krbtgt'*"
+            Should -Invoke Disable-ADAccount -ModuleName AdLifecycle -Times 0 -Exactly
+        }
+
+        It 'logs Refused = null for a change' {
+            $log = Join-Path $TestDrive 'leaver-notrefused.jsonl'
+            Disable-AdLifecycleUser -Identity lmunoz -Ticket 'INC-6' -ConfigPath $ExampleConfigPath -LogPath $log -Confirm:$false | Out-Null
+
+            (Get-Content -LiteralPath $log -Encoding UTF8)[0] | Should -Match '"Refused":null'
         }
 
         It 'logs a failed disable with Applied = false' {

@@ -8,6 +8,27 @@ version is 0, a minor version may contain breaking changes; they are called out 
 
 ## [Unreleased]
 
+### Fixed
+
+- Leaver: an account left disabled and in `DisabledOU` with groups that a previous run failed to
+  remove was skipped on the next run and kept those groups. A re-run now removes only the
+  leftover groups, without disabling it again or overwriting the original description.
+
+### Changed
+
+- Safety guard (leaver and mover): Account Operators, Server Operators, Print Operators, Backup
+  Operators, Group Policy Creator Owners, Key Admins and DnsAdmins (by name, direct membership
+  only) are protected groups too, so their members need `-Force`. Possibly breaking for runs
+  that changed such accounts without `-Force`.
+- Mover: refuses the account running it and the `-Credential` account, like the leaver.
+  Possibly breaking.
+- Audit log: refusals of the safety guard are logged (`Applied = false`, reason in the new
+  `Refused` field, `null` otherwise). Still nothing under `-WhatIf`.
+
+### Documentation
+
+- Shorter comment-based help for the leaver; the details moved to `docs/leaver.md`.
+
 ## [0.3.1] - 2026-09-29
 
 ### Changed
