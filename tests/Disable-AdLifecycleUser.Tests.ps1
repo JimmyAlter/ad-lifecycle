@@ -189,6 +189,17 @@ Describe 'Disable-AdLifecycleUser' {
             @{ Group = 'Administrators'; Source = 'BUILTIN'; Property = @{ tokenGroups = @('S-1-5-32-544') } }
             @{ Group = 'Domain Admins'; Source = 'primary group'; Property = @{ PrimaryGroupID = 512 } }
             @{ Group = 'Domain Admins'; Source = 'memberOf, no tokenGroups'; Property = @{ MemberOf = @('CN=Domain Admins,CN=Users,DC=corp,DC=example') } }
+            @{ Group = 'Group Policy Creator Owners'; Source = 'tokenGroups'; Property = @{ tokenGroups = @('S-1-5-21-1004336348-1177238915-682003330-520') } }
+            @{ Group = 'Key Admins'; Source = 'tokenGroups'; Property = @{ tokenGroups = @('S-1-5-21-1004336348-1177238915-682003330-526') } }
+            @{ Group = 'Account Operators'; Source = 'BUILTIN'; Property = @{ tokenGroups = @('S-1-5-32-548') } }
+            @{ Group = 'Server Operators'; Source = 'BUILTIN'; Property = @{ tokenGroups = @('S-1-5-32-549') } }
+            @{ Group = 'Print Operators'; Source = 'BUILTIN'; Property = @{ tokenGroups = @('S-1-5-32-550') } }
+            @{ Group = 'Backup Operators'; Source = 'BUILTIN'; Property = @{ tokenGroups = @('S-1-5-32-551') } }
+            @{ Group = 'Group Policy Creator Owners'; Source = 'primary group'; Property = @{ PrimaryGroupID = 520 } }
+            @{ Group = 'Backup Operators'; Source = 'memberOf, no tokenGroups'; Property = @{ MemberOf = @('CN=Backup Operators,CN=Builtin,DC=corp,DC=example') } }
+            @{ Group = 'Key Admins'; Source = 'memberOf, no tokenGroups'; Property = @{ MemberOf = @('CN=Key Admins,CN=Users,DC=corp,DC=example') } }
+            @{ Group = 'DnsAdmins'; Source = 'memberOf, by name'; Property = @{ MemberOf = @('CN=DnsAdmins,CN=Users,DC=corp,DC=example') } }
+            @{ Group = 'DnsAdmins'; Source = 'memberOf, moved to another OU'; Property = @{ MemberOf = @('CN=DnsAdmins,OU=Tier0,OU=Corp,DC=corp,DC=example') } }
         ) {
             Mock Get-ADUser -ModuleName AdLifecycle -ParameterFilter { $Identity -eq 'target1' } -MockWith {
                 New-TestAdUser -SamAccountName 'ops.admin' -DistinguishedName 'CN=Ops Admin,OU=Users,OU=Remote,OU=Sites,OU=Corp,DC=corp,DC=example' -Rid 1703 -Property $Property
@@ -198,6 +209,15 @@ Describe 'Disable-AdLifecycleUser' {
 
             "$($run.Errors[0])" | Should -BeLike "*'ops.admin': it is a member of $Group; review it and use -Force*"
             Should -Invoke Disable-ADAccount -ModuleName AdLifecycle -Times 0 -Exactly
+        }
+
+        It 'does not match RIDs that only start with a protected RID, or groups whose name only starts with DnsAdmins' {
+            Mock Get-ADUser -ModuleName AdLifecycle -ParameterFilter { $Identity -eq 'target1' } -MockWith {
+                New-TestAdUser -SamAccountName 'plain2' -DistinguishedName 'CN=Plain Two,OU=Users,OU=Remote,OU=Sites,OU=Corp,DC=corp,DC=example' -Rid 1705 `
+                    -Property @{ tokenGroups = @("$TestDomainSid-5260", 'S-1-5-32-5480'); MemberOf = @('CN=DnsAdmins-Readers,OU=Groups,OU=Corp,DC=corp,DC=example') }
+            }
+
+            (Invoke-GuardedLeaver).Errors | Should -BeNullOrEmpty
         }
 
         It 'offboards a member of Domain Admins with -Force' {
@@ -448,11 +468,11 @@ Describe 'Disable-AdLifecycleUser' {
             Should -Invoke Move-ADObject -ModuleName AdLifecycle -Times 1 -Exactly -ParameterFilter { $Server -eq $TestDomainController }
         }
 
-        It 'skips an account that is already disabled and in the disabled OU, with a warning' {
+        It 'skips an account that is already disabled, in the disabled OU and without groups, with a warning' {
             $csv = Join-Path $TestDrive 'rerun.csv'
             Mock Get-ADUser -ModuleName AdLifecycle -ParameterFilter { $Identity -eq 'gone1' } -MockWith {
                 New-TestAdUser -SamAccountName 'gone1' -DistinguishedName "CN=Gone One,$disabledOu" -Rid 1604 `
-                    -MemberOf $groupsToRemove[0].DistinguishedName -Property @{ Enabled = $false; Description = 'Disabled 2025-11-02 by CORP\it.admin - ticket INC-1000' }
+                    -Property @{ Enabled = $false; Description = 'Disabled 2025-11-02 by CORP\it.admin - ticket INC-1000' }
             }
 
             $result = Disable-AdLifecycleUser -Identity gone1 -Ticket 'INC-2000' -ConfigPath $ExampleConfigPath -ExportPath $csv -Confirm:$false -WarningVariable warnings -WarningAction SilentlyContinue
@@ -464,6 +484,30 @@ Describe 'Disable-AdLifecycleUser' {
             "$($warnings[0])" | Should -BeLike "*'gone1' is already disabled and in*skipped*"
             $csv | Should -Not -Exist
             foreach ($command in $AdWriteCommandNames) {
+                Should -Invoke $command -ModuleName AdLifecycle -Times 0 -Exactly
+            }
+        }
+
+        It 'on a re-run, removes only the groups a previous run failed to remove' {
+            # First run: the removal from GG-Finance failed, the move succeeded. The account is now
+            # disabled and in the disabled OU, but still a member of GG-Finance.
+            $previous = 'Disabled 2026-01-30 by CORP\it.admin - ticket INC-1000'
+            Mock Get-ADUser -ModuleName AdLifecycle -ParameterFilter { $Identity -eq 'half2' } -MockWith {
+                New-TestAdUser -SamAccountName 'half2' -DistinguishedName "CN=Half Two,$disabledOu" -Rid 1606 `
+                    -MemberOf $groupsToRemove[1].DistinguishedName -Property @{ Enabled = $false; Description = $previous }
+            }
+
+            $result = Disable-AdLifecycleUser -Identity half2 -Ticket 'INC-1000' -ConfigPath $ExampleConfigPath -ResetPassword -Confirm:$false -WarningVariable warnings -WarningAction SilentlyContinue
+
+            $result.Skipped | Should -BeFalse
+            $result.Applied | Should -BeTrue
+            $result.RemovedGroups | Should -Be @('GG-Finance')
+            $result.Description | Should -Be $previous
+            "$($warnings[0])" | Should -BeLike "*'half2' is already disabled*still in 1 group(s)*"
+            Should -Invoke Remove-ADGroupMember -ModuleName AdLifecycle -Times 1 -Exactly -ParameterFilter {
+                $Identity -eq $groupsToRemove[1].DistinguishedName -and $Members -eq "CN=Half Two,$disabledOu"
+            }
+            foreach ($command in 'Disable-ADAccount', 'Set-ADAccountPassword', 'Set-ADUser', 'Move-ADObject') {
                 Should -Invoke $command -ModuleName AdLifecycle -Times 0 -Exactly
             }
         }

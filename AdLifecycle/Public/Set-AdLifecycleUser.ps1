@@ -31,10 +31,11 @@ function Set-AdLifecycleUser {
         involved is resolved first (Get-ADGroup), and if one cannot be resolved nothing is
         changed for that user.
 
-        Safety guard, as in Disable-AdLifecycleUser: the built-in Administrator (RID 500) and
-        krbtgt (RID 502) are refused, and protected accounts (adminCount = 1, or members, also
-        nested, of Domain Admins, Schema Admins, Enterprise Admins or BUILTIN\Administrators)
-        are refused unless -Force is used. Nothing is changed for a refused user.
+        Safety guard, as in Disable-AdLifecycleUser: the built-in Administrator (RID 500),
+        krbtgt (RID 502) and the account running the command (or the -Credential account) are
+        always refused, and protected accounts are refused unless -Force is used (see
+        docs/leaver.md for the list). Nothing is changed for a refused user; the refusal is
+        written to the audit log.
 
         ConfirmImpact is High, so PowerShell asks before changing anything; -WhatIf shows the plan
         and writes nothing. Set-AdLifecycleDepartment is an alias of this command, kept for
@@ -62,9 +63,9 @@ function Set-AdLifecycleUser {
         The new manager (sAMAccountName, DN, GUID or SID). Must exist in AD.
 
     .PARAMETER Force
-        Allows changing protected accounts (adminCount = 1, or members of Domain Admins, Schema
-        Admins, Enterprise Admins or BUILTIN\Administrators). The built-in Administrator
-        (RID 500) and krbtgt (RID 502) are always refused. It does not skip the confirmation.
+        Allows changing protected accounts (adminCount = 1, or members of a privileged group).
+        The built-in Administrator (RID 500), krbtgt (RID 502) and your own account are always
+        refused. It does not skip the confirmation.
 
     .PARAMETER ConfigPath
         Path to the .psd1 configuration file. See examples/lifecycle.config.psd1.
@@ -82,9 +83,9 @@ function Set-AdLifecycleUser {
         recorded in the audit log.
 
     .PARAMETER LogPath
-        Optional audit log file: one JSON line per user changed (UTC timestamp, operator, ticket,
-        planned changes, result). Overrides LogPath from the configuration. The folder must
-        exist. Nothing is logged under -WhatIf.
+        Optional audit log file: one JSON line per user changed or refused (UTC timestamp,
+        operator, ticket, planned changes, result). Overrides LogPath from the configuration.
+        The folder must exist. Nothing is logged under -WhatIf.
 
     .EXAMPLE
         Set-AdLifecycleUser -Identity jpena -Department Sales -ConfigPath .\lifecycle.config.psd1 -WhatIf
@@ -184,6 +185,10 @@ function Set-AdLifecycleUser {
         $connection = Get-AdLifecycleConnection -Server $Server -Credential $Credential -DiscoverWritable
         $auditLog = Resolve-AdLifecycleLogPath -LogPath $LogPath -Config $config
 
+        # As in the leaver: the account running this command and the -Credential account
+        # (compared by SID) are never changed, so nobody can move themselves into other groups.
+        $callerSids = @(@(Get-AdLifecycleCallerSid) + @(Resolve-AdLifecycleCredentialSid -Connection $connection) | Where-Object { $_ })
+
         $managerDn = $null
         if ($Manager) {
             try {
@@ -210,11 +215,16 @@ function Set-AdLifecycleUser {
         }
         $userDn = [string]$user.DistinguishedName
 
-        # Same guard as the leaver (without the own-account check): never RID 500 or 502, and
+        # Same guard as the leaver: never RID 500, 502 or the caller's own account, and
         # protected accounts only with -Force.
-        $refusal = Get-AdLifecycleProtectionIssue -User $user -Force:$Force
+        $refusal = Get-AdLifecycleProtectionIssue -User $user -CallerSid $callerSids -Force:$Force
         if ($refusal) {
-            Write-Error -Message ("Refusing to change '{0}': {1}. Nothing was changed." -f $user.SamAccountName, $refusal) -Category PermissionDenied -TargetObject $Identity
+            $message = "Refusing to change '{0}': {1}. Nothing was changed." -f $user.SamAccountName, $refusal
+            if ($auditLog -and -not $WhatIfPreference) {
+                Write-AdLifecycleAuditLog -Path $auditLog -Command 'Set-AdLifecycleUser' -Target ([string]$user.SamAccountName) `
+                    -DistinguishedName $userDn -Ticket $Ticket -Applied $false -Refused $refusal -Errors $message -Connection $connection
+            }
+            Write-Error -Message $message -Category PermissionDenied -TargetObject $Identity
             return
         }
         $rdn = $userDn -replace '^((?:[^,\\]|\\.)+),.*$', '$1'

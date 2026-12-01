@@ -285,9 +285,50 @@ Describe 'Set-AdLifecycleUser (mover)' {
             }
         }
 
+        It 'refuses the account running the command, even with -Force' {
+            Mock Get-AdLifecycleCallerSid -ModuleName AdLifecycle -MockWith { "$TestDomainSid-1700" }
+            Mock Get-ADUser -ModuleName AdLifecycle -ParameterFilter { $Identity -eq 'target1' } -MockWith {
+                New-TestAdUser -SamAccountName 'it.admin' -DistinguishedName "CN=IT Admin,$adminOu" -Rid 1700 -Property @{ Department = 'Finance' }
+            }
+
+            $run = Invoke-Captured {
+                Set-AdLifecycleUser -Identity target1 -Department Sales -ConfigPath $ExampleConfigPath -Force -Confirm:$false -ErrorAction Continue
+            }
+
+            $run.Output | Should -BeNullOrEmpty
+            "$($run.Errors[0])" | Should -BeLike "Refusing to change 'it.admin': it is the account running this command*"
+            foreach ($command in $AdWriteCommandNames) {
+                Should -Invoke $command -ModuleName AdLifecycle -Times 0 -Exactly
+            }
+        }
+
+        It 'refuses the -Credential account' {
+            $serviceAccount = New-TestAdUser -SamAccountName 'svc-prov' -DistinguishedName 'CN=svc-prov,OU=Service,OU=Corp,DC=corp,DC=example' -Rid 1701 -Property @{ Department = 'Finance' }
+            Mock Get-ADUser -ModuleName AdLifecycle -ParameterFilter { $Identity -eq 'target1' } -MockWith { $serviceAccount }
+            Mock Get-ADUser -ModuleName AdLifecycle -ParameterFilter { $LDAPFilter -like '*(sAMAccountName=svc-prov)*' } -MockWith { $serviceAccount }
+            $credential = [pscredential]::new('CORP\svc-prov', [securestring]::new())
+
+            $run = Invoke-Captured {
+                Set-AdLifecycleUser -Identity target1 -Title 'Lead' -ConfigPath $ExampleConfigPath -Credential $credential -Force -Confirm:$false -ErrorAction Continue
+            }
+
+            "$($run.Errors[0])" | Should -BeLike "*'svc-prov': it is the account running this command*"
+            Should -Invoke Set-ADUser -ModuleName AdLifecycle -Times 0 -Exactly
+        }
+
+        It 'changes another user when running with -Credential' {
+            $credential = [pscredential]::new('CORP\svc-prov', [securestring]::new())
+
+            $result = Set-AdLifecycleUser -Identity jpena -Title 'Lead' -ConfigPath $ExampleConfigPath -Credential $credential -Confirm:$false
+
+            $result.Applied | Should -BeTrue
+        }
+
         It 'refuses a protected account (<Case>) without -Force and changes it with -Force' -ForEach @(
             @{ Case = 'adminCount = 1'; Property = @{ adminCount = 1 }; Message = '*adminCount is 1*' }
             @{ Case = 'nested Domain Admins'; Property = @{ tokenGroups = @('S-1-5-21-1004336348-1177238915-682003330-512') }; Message = '*member of Domain Admins*' }
+            @{ Case = 'Account Operators'; Property = @{ tokenGroups = @('S-1-5-32-548') }; Message = '*member of Account Operators*' }
+            @{ Case = 'DnsAdmins'; Property = @{ MemberOf = @('CN=DnsAdmins,CN=Users,DC=corp,DC=example') }; Message = '*member of DnsAdmins*' }
         ) {
             $userProperties = @{ Department = 'Finance' } + $Property
             Mock Get-ADUser -ModuleName AdLifecycle -ParameterFilter { $Identity -eq 'target1' } -MockWith {

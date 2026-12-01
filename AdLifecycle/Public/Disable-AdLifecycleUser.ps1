@@ -4,54 +4,34 @@ function Disable-AdLifecycleUser {
         Offboards an Active Directory user (leaver): disable, record and strip groups, tag, move.
 
     .DESCRIPTION
-        For each user, after confirmation:
+        After one confirmation per user: records every group membership (in the result and,
+        with -ExportPath, in a CSV written before any change), disables the account, sets the
+        description to "Disabled yyyy-MM-dd by <operator> - ticket <id>", removes every group
+        except the primary group and Domain Users (matched by RID), and moves the account to
+        DisabledOU. If the CSV cannot be written or disabling fails, nothing else is changed.
 
-        1. Records every current group membership in the output object and, with -ExportPath,
-           appends it to a CSV before anything is changed (if the CSV cannot be written, the user
-           is left untouched).
-        2. Disables the account. If this fails, nothing else is changed for that user.
-           With -ResetPassword, then sets a random 64-character password that is not kept.
-        3. Sets the description to "Disabled yyyy-MM-dd by <operator> - ticket <id>".
-        4. Removes every group membership except the primary group and Domain Users. Both are
-           matched by RID (primaryGroupID and 513), not by name, so localized domains work.
-           Memberships are read from the user's memberOf and primaryGroupID, not with
-           Get-ADPrincipalGroupMembership, which fails for users in groups that contain foreign
-           security principals.
-        5. Moves the account to DisabledOU from the configuration (skipped if already there).
+        Refused without changes: the built-in Administrator, krbtgt and the account running the
+        command (or the -Credential account); protected accounts unless -Force. A re-run skips
+        an account that is fully offboarded, and only removes the groups left over on one that
+        is disabled and in DisabledOU but still has memberships.
 
-        Safety guard: the command refuses, with an error and without changing anything, the
-        built-in Administrator (RID 500), krbtgt (RID 502) and the account running it (the
-        current Windows user, and the -Credential account, looked up in AD by UPN or
-        sAMAccountName and compared by SID). Protected accounts are refused unless -Force is
-        used: adminCount = 1, or membership (also nested, from tokenGroups) of Domain Admins,
-        Schema Admins, Enterprise Admins or BUILTIN\Administrators.
-
-        Idempotent: an account that is already disabled and already in DisabledOU is skipped with
-        a warning (Skipped = $true), so re-running a bulk CSV does not overwrite the original
-        description, date and ticket.
-
-        -Ticket is mandatory: every leaver is traceable to a request. ConfirmImpact is High, so
-        PowerShell asks before changing anything; -WhatIf shows the plan and writes nothing
-        (not even the CSV). Failures in steps 3-5 are reported as errors and listed in the result
-        without stopping the remaining steps.
-
-        Requires the ActiveDirectory module (RSAT) at run time.
+        Requires the ActiveDirectory module (RSAT). Steps, the safety guard and re-runs are
+        explained in docs/leaver.md.
 
     .PARAMETER Identity
         The user to offboard: sAMAccountName, DN, GUID or SID. Accepts pipeline input, including
-        objects with a SamAccountName property (Get-ADUser output, Import-Csv rows).
+        Get-ADUser output and Import-Csv rows with a SamAccountName column.
 
     .PARAMETER Ticket
         Ticket or request id (letters, digits and # . / - _; up to 64 characters). Written into
-        the description and the CSV.
+        the description, the CSV and the audit log.
 
     .PARAMETER ConfigPath
         Path to the .psd1 configuration file. See examples/lifecycle.config.psd1.
 
     .PARAMETER Server
-        Domain controller to use for every read and write. When omitted, one writable domain
-        controller is located once (Get-ADDomainController -Discover -Writable) and pinned for the
-        whole run, so every step for a user goes to the same DC.
+        Domain controller for every read and write. By default one writable DC is discovered
+        and pinned for the whole run.
 
     .PARAMETER Credential
         Account to connect to Active Directory as. Defaults to the current user.
@@ -60,30 +40,20 @@ function Disable-AdLifecycleUser {
         Optional CSV file to append the recorded memberships to (UTF-8). Created if missing.
 
     .PARAMETER Force
-        Allows offboarding protected accounts: adminCount = 1, or members of Domain Admins,
-        Schema Admins, Enterprise Admins or BUILTIN\Administrators. It does not lift the refusal
-        for the built-in Administrator (RID 500), krbtgt (RID 502) or your own account, and it
-        does not skip the confirmation.
+        Allows offboarding protected accounts (docs/leaver.md). Never lifts the refusal of the
+        built-in Administrator, krbtgt or your own account, and does not skip the confirmation.
 
     .PARAMETER ResetPassword
-        After disabling, reset the password to a random 64-character value that is discarded:
-        it is not returned, printed or logged. Part of the same confirmation. A failure is
-        reported as an error and the remaining steps still run.
+        After disabling, reset the password to a random 64-character value that is discarded.
 
     .PARAMETER LogPath
-        Optional audit log file: one JSON line per offboarded user (UTC timestamp, operator,
-        ticket, planned changes, result). Overrides LogPath from the configuration. The folder
-        must exist. Nothing is logged under -WhatIf.
+        Optional audit log file (JSON Lines); overrides LogPath from the configuration. Changes
+        and refusals are logged; nothing is logged under -WhatIf.
 
     .EXAMPLE
         Disable-AdLifecycleUser -Identity jpena -Ticket INC-4821 -ConfigPath .\lifecycle.config.psd1 -WhatIf
 
         Shows which groups would be removed, the new description and the target OU.
-
-    .EXAMPLE
-        Disable-AdLifecycleUser -Identity jpena -Ticket INC-4821 -ConfigPath .\lifecycle.config.psd1 -ExportPath .\leavers.csv
-
-        Offboards jpena after confirmation and keeps a CSV record of the memberships removed.
 
     .EXAMPLE
         Import-Csv .\leavers.csv | Disable-AdLifecycleUser -ConfigPath .\lifecycle.config.psd1 -ExportPath .\removed.csv -Confirm:$false
@@ -162,16 +132,35 @@ function Disable-AdLifecycleUser {
         # Safety guard, before anything else is read or planned: see Get-AdLifecycleProtectionIssue.
         $refusal = Get-AdLifecycleProtectionIssue -User $user -CallerSid $callerSids -Force:$Force
         if ($refusal) {
-            Write-Error -Message ("Refusing to offboard '{0}': {1}. Nothing was changed." -f $user.SamAccountName, $refusal) -Category PermissionDenied -TargetObject $Identity
+            $message = "Refusing to offboard '{0}': {1}. Nothing was changed." -f $user.SamAccountName, $refusal
+            if ($auditLog -and -not $WhatIfPreference) {
+                Write-AdLifecycleAuditLog -Path $auditLog -Command 'Disable-AdLifecycleUser' -Target ([string]$user.SamAccountName) `
+                    -DistinguishedName $userDn -Ticket $Ticket -Applied $false -Refused $refusal -Errors $message -Connection $connection
+            }
+            Write-Error -Message $message -Category PermissionDenied -TargetObject $Identity
             return
         }
 
         $parentDn = $userDn -replace '^(?:[^,\\]|\\.)+,', ''
         $needsMove = $parentDn -ne $disabledOu
 
-        # Already offboarded (disabled and in DisabledOU): leave it alone, so a re-run of a bulk
-        # CSV does not overwrite the original description, date and ticket.
-        if ($user.Enabled -eq $false -and -not $needsMove) {
+        try {
+            $memberships = @(Get-AdLifecycleUserGroup -User $user -Connection $connection)
+        } catch {
+            Write-Error -Message ("Could not read the group memberships of '{0}'; nothing was changed: {1}" -f $userDn, $_.Exception.Message) -Category ReadError -TargetObject $Identity
+            return
+        }
+
+        # The primary group cannot be removed (AD refuses) and Domain Users is kept on purpose.
+        # Both are matched by RID so this also works when "Domain Users" is localized.
+        $kept = @($memberships | Where-Object { $_.IsPrimary -or $_.IsDomainUsers })
+        $toRemove = @($memberships | Where-Object { -not ($_.IsPrimary -or $_.IsDomainUsers) })
+
+        # Already disabled and in DisabledOU: a previous run got that far. Leave the description,
+        # date and ticket of that run alone. With no groups left, skip the account; with groups
+        # left (a removal failed last time), only remove those.
+        $resume = $user.Enabled -eq $false -and -not $needsMove
+        if ($resume -and $toRemove.Count -eq 0) {
             Write-Warning ("'{0}' is already disabled and in '{1}'; skipped (description and groups left as they are)." -f $user.SamAccountName, $disabledOu)
             [pscustomobject]@{
                 PSTypeName          = 'AdLifecycle.LeaverResult'
@@ -192,20 +181,14 @@ function Disable-AdLifecycleUser {
             }
             return
         }
-
-        try {
-            $memberships = @(Get-AdLifecycleUserGroup -User $user -Connection $connection)
-        } catch {
-            Write-Error -Message ("Could not read the group memberships of '{0}'; nothing was changed: {1}" -f $userDn, $_.Exception.Message) -Category ReadError -TargetObject $Identity
-            return
+        if ($resume) {
+            Write-Warning ("'{0}' is already disabled and in '{1}' but still in {2} group(s); only removing those (description left as it is)." -f $user.SamAccountName, $disabledOu, $toRemove.Count)
         }
 
-        # The primary group cannot be removed (AD refuses) and Domain Users is kept on purpose.
-        # Both are matched by RID so this also works when "Domain Users" is localized.
-        $kept = @($memberships | Where-Object { $_.IsPrimary -or $_.IsDomainUsers })
-        $toRemove = @($memberships | Where-Object { -not ($_.IsPrimary -or $_.IsDomainUsers) })
-
         $description = 'Disabled {0} by {1} - ticket {2}' -f $today, $operator, $Ticket
+        if ($resume) {
+            $description = $user.Description
+        }
 
         $result = [pscustomobject]@{
             PSTypeName          = 'AdLifecycle.LeaverResult'
@@ -226,11 +209,15 @@ function Disable-AdLifecycleUser {
         }
 
         $steps = [System.Collections.Generic.List[string]]::new()
-        $steps.Add('Disable the account')
-        if ($ResetPassword) {
-            $steps.Add('reset the password to a random value that is not kept')
+        if ($resume) {
+            $steps.Add('Already disabled; keep the description')
+        } else {
+            $steps.Add('Disable the account')
+            if ($ResetPassword) {
+                $steps.Add('reset the password to a random value that is not kept')
+            }
+            $steps.Add("set description '$description'")
         }
-        $steps.Add("set description '$description'")
         if ($toRemove.Count -gt 0) {
             $steps.Add(('remove from {0} group(s): {1}' -f $toRemove.Count, ($result.RemovedGroups -join ', ')))
         } else {
@@ -279,17 +266,19 @@ function Disable-AdLifecycleUser {
         $removed = [System.Collections.Generic.List[string]]::new()
         $failed = [System.Collections.Generic.List[string]]::new()
         try {
-            try {
-                Disable-ADAccount -Identity $userDn -Confirm:$false -ErrorAction Stop @connection
-            } catch {
-                $message = "Failed to disable '{0}'; no other changes were made: {1}" -f $userDn, $_.Exception.Message
-                $errors.Add($message)
-                Write-Error -Message $message -Category WriteError -TargetObject $Identity
-                return
+            if (-not $resume) {
+                try {
+                    Disable-ADAccount -Identity $userDn -Confirm:$false -ErrorAction Stop @connection
+                } catch {
+                    $message = "Failed to disable '{0}'; no other changes were made: {1}" -f $userDn, $_.Exception.Message
+                    $errors.Add($message)
+                    Write-Error -Message $message -Category WriteError -TargetObject $Identity
+                    return
+                }
             }
             $result.Applied = $true
 
-            if ($ResetPassword) {
+            if ($ResetPassword -and -not $resume) {
                 # A new random password that nobody sees: generated, set, and dropped. It is not
                 # returned, printed or logged. Old credentials cached anywhere stop working.
                 $newPassword = $null
@@ -309,12 +298,14 @@ function Disable-AdLifecycleUser {
                 }
             }
 
-            try {
-                Set-ADUser -Identity $userDn -Description $description -Confirm:$false -ErrorAction Stop @connection
-            } catch {
-                $message = "'{0}' is disabled, but setting the description failed: {1}" -f $userDn, $_.Exception.Message
-                $errors.Add($message)
-                Write-Error -Message $message -Category WriteError -TargetObject $Identity
+            if (-not $resume) {
+                try {
+                    Set-ADUser -Identity $userDn -Description $description -Confirm:$false -ErrorAction Stop @connection
+                } catch {
+                    $message = "'{0}' is disabled, but setting the description failed: {1}" -f $userDn, $_.Exception.Message
+                    $errors.Add($message)
+                    Write-Error -Message $message -Category WriteError -TargetObject $Identity
+                }
             }
 
             foreach ($group in $toRemove) {
@@ -348,10 +339,14 @@ function Disable-AdLifecycleUser {
                 if ($needsMove) {
                     $moveTo = $disabledOu
                 }
+                $newDescription = $description
+                if ($resume) {
+                    $newDescription = $null
+                }
                 $changes = [ordered]@{
-                    Disable       = $true
-                    ResetPassword = [bool]$ResetPassword
-                    Description   = $description
+                    Disable       = -not $resume
+                    ResetPassword = [bool]$ResetPassword -and -not $resume
+                    Description   = $newDescription
                     RemoveGroups  = @($toRemove | ForEach-Object { $_.Name })
                     KeptGroups    = @($kept | ForEach-Object { $_.Name })
                     MoveTo        = $moveTo

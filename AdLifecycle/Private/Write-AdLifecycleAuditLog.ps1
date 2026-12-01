@@ -4,17 +4,21 @@ function Write-AdLifecycleAuditLog {
         Appends one JSON line describing a change to the audit log (JSON Lines, UTF-8, no BOM).
 
     .DESCRIPTION
-        One line per user per command run that attempted a change:
+        One line per user per command run that attempted a change, or that the safety guard
+        refused:
 
             TimestampUtc, Operator, CredentialUser, Server, Command, Target, DistinguishedName,
-            Ticket, Changes, Applied, FailedGroups, Errors
+            Ticket, Changes, Applied, Refused, FailedGroups, Errors
+
+        Refused is the reason the guard gave (Applied is then $false), or null.
 
         Changes is what was planned (groups, OU, attributes). Callers never pass passwords;
         the joiner's initial password is not part of Changes.
 
         Writing the log must never undo or hide an AD change that already happened (the joiner
         still has to return the initial password), so a failure to write is a warning, not an
-        error. Nothing is logged under -WhatIf: the callers only log after ShouldProcess.
+        error. Nothing is logged under -WhatIf: the callers only log after ShouldProcess, or, for
+        a refusal, when $WhatIfPreference is not set.
     #>
     [CmdletBinding()]
     param(
@@ -34,6 +38,8 @@ function Write-AdLifecycleAuditLog {
         [System.Collections.IDictionary]$Changes = @{},
 
         [bool]$Applied,
+
+        [string]$Refused,
 
         [string[]]$FailedGroups = @(),
 
@@ -58,11 +64,12 @@ function Write-AdLifecycleAuditLog {
         Ticket            = $Ticket
         Changes           = $Changes
         Applied           = $Applied
+        Refused           = $Refused
         FailedGroups      = @($FailedGroups | Where-Object { $_ })
         Errors            = @($Errors | Where-Object { $_ })
     }
     # Unbound [string] parameters are '' - log them as null.
-    foreach ($key in 'DistinguishedName', 'Ticket') {
+    foreach ($key in 'DistinguishedName', 'Ticket', 'Refused') {
         if (-not $entry[$key]) {
             $entry[$key] = $null
         }
