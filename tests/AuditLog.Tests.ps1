@@ -235,7 +235,7 @@ Describe 'Audit log' {
             $log = Join-Path $TestDrive 'leaver-notrefused.jsonl'
             Disable-AdLifecycleUser -Identity lmunoz -Ticket 'INC-6' -ConfigPath $ExampleConfigPath -LogPath $log -Confirm:$false | Out-Null
 
-            (Get-Content -LiteralPath $log -Encoding UTF8)[0] | Should -Match '"Refused":null'
+            @(Get-Content -LiteralPath $log -Encoding UTF8)[0] | Should -Match '"Refused":null'
         }
 
         It 'logs a failed disable with Applied = false' {
